@@ -49,6 +49,7 @@ def setup_link(number, endpoint):
     run("ip", "link", "add", relay, "type", "veth", "peer", "name", peer)
     run("ip", "link", "set", peer, "netns", str(endpoint))
     for iface, host, prefix in ((relay, 1, ()), (peer, 2, ("nsenter", "-t", str(endpoint), "-n"))):
+        run(*prefix, "ip", "link", "set", iface, "addrgenmode", "none")
         run(*prefix, "ip", "link", "set", iface, "up")
         run(*prefix, "ip", "addr", "add", f"192.0.2.{number * 4 + host}/30", "dev", iface)
         run(*prefix, "ip", "-6", "addr", "add", f"fe80::{number * 4 + host}/64", "dev", iface, "nodad")
