@@ -21,7 +21,7 @@ serde = { version = "1.0", features = ["derive"] }
 signal-hook = "0.3"
 socket2 = { version = "0.5", features = ["all"] }
 thiserror = "1.0"
-toml = "0.8"
+toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "time"] }
 
