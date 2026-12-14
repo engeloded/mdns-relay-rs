@@ -18,7 +18,7 @@ libc = "0.2"
 mio = { version = "0.8", features = ["net", "os-poll"] }
 nix = { version = "0.27", features = ["user"] }
 serde = { version = "1.0", features = ["derive"] }
-signal-hook = "0.3"
+signal-hook = "0.4"
 socket2 = { version = "0.5", features = ["all"] }
 thiserror = "1.0"
 toml = "0.8"
