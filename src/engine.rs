@@ -1,6 +1,6 @@
 //! Core relay engine for the mDNS relay
 
-use std::collections::{HashMap, hash_map::DefaultHasher};
+use std::collections::{BTreeSet, HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -9,7 +9,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use dashmap::DashMap;
 use mio::{Events, Interest, Poll, Token};
 use signal_hook::{consts::SIGTERM, consts::SIGINT, consts::SIGHUP, iterator::Signals};
 use tracing::{debug, error, info, warn, instrument};
@@ -84,7 +83,8 @@ struct CacheEntry {
 /// and the main event loop using Linux epoll for high performance.
 pub struct MioRelayEngine {
     config: Config,
-    cache: DashMap<u64, CacheEntry>,
+    cache: HashMap<u64, CacheEntry>,
+    cache_order: BTreeSet<(Instant, u64)>,
     poll: Poll,
     events: Events,
     handlers: HashMap<Token, MioSocketHandler>,
@@ -307,7 +307,8 @@ impl MioRelayEngine {
 
         Ok(MioRelayEngine {
             config,
-            cache: DashMap::with_capacity(max_cache_size),
+            cache: HashMap::new(),
+            cache_order: BTreeSet::new(),
             poll,
             events,
             handlers,
@@ -521,7 +522,7 @@ impl MioRelayEngine {
                     );
                 }
 
-                // Update cache settings (safe to change at runtime)
+                // Update cache settings and apply new limits immediately.
                 if let Some(new_ttl) = new_config.ttl {
                     self.cache_ttl = Duration::from_secs(new_ttl);
                     info!(ttl_seconds = new_ttl, "Updated cache TTL");
@@ -536,6 +537,8 @@ impl MioRelayEngine {
                     self.loop_detection_window = Duration::from_millis(new_loop_detection);
                     info!(loop_detection_ms = new_loop_detection, "Updated loop detection window");
                 }
+
+                self.cleanup_cache();
 
                 // Update the stored config
                 self.config = new_config;
@@ -569,7 +572,7 @@ impl MioRelayEngine {
         interface = %receiving_interface,
         payload_len = payload.len()
     ))]
-    fn should_forward(&self, payload: &[u8], src_ip: &str, receiving_interface: &str) -> bool {
+    fn should_forward(&mut self, payload: &[u8], src_ip: &str, receiving_interface: &str) -> bool {
         let hash = self.calculate_directional_hash(payload, src_ip, receiving_interface);
         let now = Instant::now();
 
@@ -582,67 +585,35 @@ impl MioRelayEngine {
             }
         };
 
-        // Lock-free cache operation using DashMap
-        match self.cache.entry(hash) {
-            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
-                let cache_entry = entry.get();
-                // Use configurable loop detection window
-                if cache_entry.src_addr == src_addr &&
-                   now.duration_since(cache_entry.timestamp) < self.loop_detection_window {
-                    debug!(
-                        hash = format!("{:#x}", hash),
-                        "Dropping duplicate directional packet"
-                    );
-                    false
-                } else {
-                    // Update with new timestamp
-                    entry.insert(CacheEntry {
-                        src_addr,
-                        timestamp: now,
-                    });
-                    true
-                }
+        if let Some(entry) = self.cache.get(&hash) {
+            let age = now.duration_since(entry.timestamp);
+            if entry.src_addr == src_addr && age < self.loop_detection_window && age <= self.cache_ttl {
+                debug!(hash = format_args!("{hash:#x}"), "Dropping duplicate packet");
+                return false;
             }
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                entry.insert(CacheEntry {
-                    src_addr,
-                    timestamp: now,
-                });
-                true
-            }
+            self.cache_order.remove(&(entry.timestamp, hash));
+        } else if self.cache.len() >= self.max_cache_size {
+            self.evict_oldest();
+        }
+
+        self.cache.insert(hash, CacheEntry { src_addr, timestamp: now });
+        self.cache_order.insert((now, hash));
+        true
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some((_, hash)) = self.cache_order.pop_first() {
+            self.cache.remove(&hash);
         }
     }
 
-    /// Cleans up expired cache entries
-    ///
-    /// This method removes old entries from the duplicate detection cache
-    /// to prevent memory growth and maintain performance.
-    #[instrument(skip(self))]
-    fn cleanup_cache(&self) {
+    fn cleanup_cache(&mut self) {
         let now = Instant::now();
-        let original_size = self.cache.len();
-
-        self.cache.retain(|_hash, cache_entry| {
-            now.duration_since(cache_entry.timestamp) <= self.cache_ttl
-        });
-
-        let cleaned = original_size - self.cache.len();
-        if cleaned > 0 {
-            debug!(
-                cleaned_entries = cleaned,
-                ttl_ms = self.cache_ttl.as_millis(),
-                remaining_entries = self.cache.len(),
-                "Cache cleanup completed"
-            );
-        }
-
-        // Enforce maximum cache size
-        if self.cache.len() > self.max_cache_size {
-            warn!(
-                current_size = self.cache.len(),
-                max_size = self.max_cache_size,
-                "Cache size exceeds maximum, consider increasing cache_size or decreasing ttl"
-            );
+        while let Some(&(timestamp, _)) = self.cache_order.first() {
+            if self.cache.len() <= self.max_cache_size && now.duration_since(timestamp) <= self.cache_ttl {
+                break;
+            }
+            self.evict_oldest();
         }
     }
 
@@ -794,7 +765,8 @@ mod tests {
 
         MioRelayEngine {
             config,
-            cache: DashMap::new(),
+            cache: HashMap::new(),
+            cache_order: BTreeSet::new(),
             poll: Poll::new().unwrap(),
             events: Events::with_capacity(64),
             handlers: HashMap::new(),
@@ -830,7 +802,7 @@ mod tests {
 
     #[test]
     fn test_loop_detection() {
-        let engine = create_test_engine();
+        let mut engine = create_test_engine();
 
         let payload = b"test packet";
         let src_ip = "192.168.1.1:5353";
@@ -849,7 +821,7 @@ mod tests {
 
     #[test]
     fn test_cache_cleanup() {
-        let engine = create_test_engine();
+        let mut engine = create_test_engine();
 
         // Add some cache entries
         let payload = b"test packet";
@@ -862,14 +834,19 @@ mod tests {
         assert!(engine.should_forward(payload, src_ip2, interface));
 
         // Cache should have entries
-        assert!(engine.cache.len() > 0);
+        assert!(!engine.cache.is_empty());
 
-        // Wait for TTL and cleanup
-        std::thread::sleep(Duration::from_millis(11000)); // Longer than 10s TTL
+        // Age the first entry without waiting on the wall clock.
+        let hash = engine.calculate_directional_hash(payload, src_ip1, interface);
+        let entry = engine.cache.get_mut(&hash).unwrap();
+        engine.cache_order.remove(&(entry.timestamp, hash));
+        entry.timestamp -= Duration::from_secs(11);
+        engine.cache_order.insert((entry.timestamp, hash));
         engine.cleanup_cache();
 
-        // Cache should be empty after cleanup
-        assert_eq!(engine.cache.len(), 0);
+        assert_eq!(engine.cache.len(), 1);
+        assert_eq!(engine.cache_order.len(), 1);
+        assert!(!engine.cache.contains_key(&hash));
     }
 
     #[test]
@@ -891,51 +868,41 @@ mod tests {
         RELOAD_FLAG.store(false, Ordering::Relaxed);
     }
 
-    #[tokio::test]
-    async fn test_integration_packet_forwarding() {
-        // This is a basic integration test that would need network namespace setup
-        // for full testing. For now, we test the configuration and setup logic.
+    #[test]
+    fn test_cache_capacity_evicts_oldest_entry() {
+        let mut engine = create_test_engine();
+        engine.max_cache_size = 2;
+        let source = "192.0.2.1:5353";
+        let interface = "eth0";
 
-        use tempfile::NamedTempFile;
+        for payload in [b"first".as_slice(), b"second", b"third"] {
+            assert!(engine.should_forward(payload, source, interface));
+        }
+
+        assert_eq!(engine.cache.len(), 2);
+        assert!(!engine.should_forward(b"second", source, interface));
+        assert!(engine.should_forward(b"first", source, interface));
+        assert_eq!(engine.cache.len(), 2);
+    }
+
+    #[test]
+    fn test_cache_shrinks_on_reload() {
         use std::io::Write;
 
-        let mut temp_file = NamedTempFile::new().expect("Failed to create temp file");
-        let config_content = r#"
-ttl = 10
-cache_size = 1000
-log_level = "info"
-log_format = "pretty"
-buffer_size = 2048
-max_events = 64
-loop_detection_ms = 200
-stats_interval_seconds = 300
-cleanup_interval_seconds = 30
-max_packet_size = 9000
-
+        let mut config = tempfile::NamedTempFile::new().unwrap();
+        writeln!(config, r#"cache_size = 1
 [[interface]]
-src = "lo"
-dst = "eth0"
-stack = "dual"
-"#;
-        temp_file.write_all(config_content.as_bytes()).expect("Failed to write config");
-        let config_path = temp_file.path().to_path_buf();
-        let config = crate::config::load_config(&config_path).expect("Failed to load config");
+src = "eth0"
+dst = "eth1"
+stack = "dual""#).unwrap();
+        let mut engine = create_test_engine();
+        engine.config_path = config.path().to_path_buf();
 
-        // Test that we can create an engine (this will validate interfaces exist)
-        // Note: This might fail on systems without 'lo' interface, but that's rare
-        let result = MioRelayEngine::new(config, config_path);
+        assert!(engine.should_forward(b"first", "192.0.2.1:5353", "eth0"));
+        assert!(engine.should_forward(b"second", "192.0.2.1:5353", "eth0"));
+        engine.reload_config().unwrap();
 
-        match result {
-            Ok(_engine) => {
-                // Engine created successfully - interfaces exist and configuration is valid
-                // In a real integration test, we would send actual mDNS packets here
-                println!("Integration test: Engine created successfully");
-            }
-            Err(e) => {
-                // This might happen if the 'lo' interface doesn't exist or can't be bound
-                println!("Integration test warning: {}", e);
-                // This is not necessarily a test failure - it depends on the test environment
-            }
-        }
+        assert_eq!(engine.cache.len(), 1);
+        assert!(!engine.should_forward(b"second", "192.0.2.1:5353", "eth0"));
     }
 }

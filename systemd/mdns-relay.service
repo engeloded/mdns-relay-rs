@@ -8,6 +8,8 @@ StartLimitBurst=3
 
 [Service]
 Type=exec
+User=65534
+Group=65534
 ExecStart=/usr/local/bin/mdns-relay
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
@@ -44,8 +46,6 @@ SyslogIdentifier=mdns-relay
 
 # Configuration file access
 ReadOnlyPaths=/etc/mdns-relay.toml
-ConfigurationDirectory=mdns-relay
-ConfigurationDirectoryMode=0755
 
 [Install]
 WantedBy=multi-user.target

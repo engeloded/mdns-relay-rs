@@ -1,41 +1,15 @@
-# ───────────────
-# Build-time ARG
-# ───────────────
-ARG VERSION=dev
-ARG BIN_NAME=mdns-relay
+FROM docker.io/library/alpine:3.24
 
-# ───────────────
-# Base Image
-# ───────────────
-FROM alpine:3.19
-
-# Re-declare ARG so it's visible to the final image
 ARG VERSION
+ARG REVISION
 ARG BIN_NAME
 
-# ───────────────
-# Install Dependencies
-# ───────────────
-RUN apk add --no-cache ca-certificates tzdata
-
-# ───────────────
-# Copy Binary
-# ───────────────
-COPY dist/${BIN_NAME} /usr/local/bin/mdns-relay
-
-# ───────────────
-# Image Metadata (OpenContainers labels)
-# ───────────────
-LABEL org.opencontainers.image.title="mdns-relay" \
-      org.opencontainers.image.description="Multicast DNS relay written in Rust to bridge subnets for mDNS services." \
+LABEL org.opencontainers.image.title="mDNS Relay" \
+      org.opencontainers.image.description="Relay mDNS multicast between Linux network interfaces" \
+      org.opencontainers.image.source="https://github.com/engeloded/mdns-relay-rs" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.url="https://github.com/engeloded/mdns-relay" \
-      org.opencontainers.image.authors="Oded Engel <engeloded@gmail.com>" \
-      org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.source="https://github.com/engeloded/mdns-relay" \
-      mdns-relay.version="${VERSION}"
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="MIT"
 
-# ───────────────
-# Entrypoint
-# ───────────────
+COPY dist/${BIN_NAME} /usr/local/bin/mdns-relay
 ENTRYPOINT ["/usr/local/bin/mdns-relay"]

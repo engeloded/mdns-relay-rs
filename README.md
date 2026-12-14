@@ -1,296 +1,83 @@
-# mdns-relay
+# mDNS Relay
 
-A lightweight, high-performance **mDNS (multicast DNS) relay** written in Rust.
+mDNS Relay forwards multicast DNS traffic between selected interfaces on a Linux host. Use it to make services discoverable across VLANs, bridges, or other separate network segments. The relay forwards IPv4 and IPv6 mDNS traffic. Clients still need network access to the services they discover.
 
-It forwards mDNS packets between network interfaces for both **IPv4 and IPv6**, enabling service discovery across isolated subnets — ideal for **Matter**, **HomeKit**, and other protocols that rely on link-local multicast.
+## Configuration
 
----
-
-## ✨ Features
-
-* 📡 Supports IPv4 (`224.0.0.251`) and IPv6 (`ff02::fb`)
-* 🔁 Interface-to-interface forwarding with unidirectional or bidirectional configuration
-* 🧠 Loop prevention with TTL-based deduplication cache
-* 🔧 Clean, TOML-based configuration (config-driven architecture)
-* ⚡ Single-threaded `tokio` async runtime
-* 🖥️ Native systemd support for Linux
-* 🐳 Docker-ready with multi-arch support (x86\_64, ARM64, ARMv7)
-* 📊 Runtime statistics logging for packet processing
-
----
-
-## 🚀 Quick Start
-
-### Requirements
-
-* Linux (with multicast + `NET_RAW` support)
-* Docker (for container usage; host networking required)
-* `systemd` (for native service management)
-
-### Install & Run
-
-```bash
-# Build or download binary
-make build
-
-# Copy config and binary
-sudo cp target/x86_64-unknown-linux-musl/release/mdns-relay /usr/local/bin/
-sudo cp etc/mdns-relay.toml /etc/
-
-# Run manually (uses /etc/mdns-relay.toml)
-mdns-relay
-
-# Show version or help
-mdns-relay --version
-mdns-relay --help
-```
-
----
-
-## 🔧 Configuration (`/etc/mdns-relay.toml`)
-
-The service is fully config-driven using a TOML file.
-
-By default, it loads `/etc/mdns-relay.toml`, but this path can be overridden via `--config`.
-
-➡️ See the full documented config file at [`etc/mdns-relay.toml`](./etc/mdns-relay.toml) for all supported options and examples.
+Copy [the sample configuration](etc/mdns-relay.toml) to `/etc/mdns-relay.toml` and replace the interface names. Run `ip -br addr` on the relay host to find them. Each entry forwards in one direction. For discovery in both directions, add the reverse entry.
 
 ```toml
-# Interface bridging
 [[interface]]
-src = "eth0"
-dst = "wlan0"
+src = "br-lan"
+dst = "br-iot"
 stack = "dual"
 
 [[interface]]
-src = "wlan0"
-dst = "eth0"
+src = "br-iot"
+dst = "br-lan"
 stack = "dual"
-
-# TTL-based cache to prevent loops
-ttl = 10
-cache_size = 1000
-
-# Logging
-log_level = "info"
-log_format = "pretty"
-
-# Performance tuning
-buffer_size = 2048
-max_events = 64
-loop_detection_ms = 200
-stats_interval_seconds = 300
-cleanup_interval_seconds = 30
-max_packet_size = 9000
 ```
 
-> 🔍 See [example configurations](#-example-configurations) for VLANs, Docker, and Proxmox setups.
+Set `stack` to `ipv4`, `ipv6`, or `dual` (the default). For IPv4, give each interface an IPv4 address. For IPv6, enable IPv6 and give each interface a link-local address. Only relay between segments where you intend to share service advertisements.
 
----
+Place optional settings before the first `[[interface]]` entry. Common settings are `cache_size = 1000` for the duplicate cache, `loop_detection_ms = 200` for the duplicate window, `log_level = "debug"` for packet logs, and `log_format = "json"` for structured logs. Restart after changing interface pairs, socket settings, or logging.
 
-## 🖥️ Run as systemd Service (Linux)
+## Run with Docker
 
-```bash
-# Install binary + service
-make install
+The container uses the Linux host's network namespace to reach its interfaces. Keep the configuration readable by UID 65534.
 
-# Start service
+```sh
+docker run -d --name mdns-relay --restart unless-stopped \
+  --network host --user 65534:65534 --cap-drop ALL --cap-add NET_RAW \
+  --security-opt no-new-privileges --read-only \
+  --mount type=bind,src=/etc/mdns-relay.toml,dst=/etc/mdns-relay.toml,readonly \
+  engeloded/mdns-relay:1.0.1
+```
+
+The image also works with [Docker Compose](docker-compose.yml). For [Swarm](docker-compose-swarm.yml), put the config on the node with the relay interfaces and label that node `mdns-relay=true` before deploying the stack.
+
+## Run with systemd
+
+Download the binary for your system and `SHA256SUMS` from [GitHub Releases](https://github.com/engeloded/mdns-relay-rs/releases). Verify the downloaded binary before installing. This example uses x86-64.
+
+```sh
+grep ' mdns-relay-1.0.1-x86_64-unknown-linux-musl$' SHA256SUMS | sha256sum --check
+sudo install -m 0755 mdns-relay-1.0.1-x86_64-unknown-linux-musl /usr/local/bin/mdns-relay
+```
+
+Install the [systemd unit](systemd/mdns-relay.service) and start it after editing the config.
+
+```sh
+sudo install -m 0644 mdns-relay.service /etc/systemd/system/mdns-relay.service
+sudo systemctl daemon-reload
 sudo systemctl enable --now mdns-relay
-sudo systemctl status mdns-relay
-
-# Logs
-sudo journalctl -u mdns-relay -f
+journalctl -u mdns-relay -f
 ```
 
----
+For a different configuration path, use `mdns-relay --config FILE`.
 
-## 🐳 Run with Docker
+## Supported platforms
 
-```bash
-docker build -t mdns-relay .
+| Linux architecture | Binary suffix | Container platform |
+| --- | --- | --- |
+| x86-64 | `x86_64-unknown-linux-musl` | `linux/amd64` |
+| ARM64 | `aarch64-unknown-linux-musl` | `linux/arm64` |
+| ARMv7 hard-float | `armv7-unknown-linux-musleabihf` | `linux/arm/v7` |
+| 32-bit x86 | `i686-unknown-linux-musl` | `linux/386` |
 
-docker run --rm --net=host --cap-add=NET_RAW \
-  -v /etc/mdns-relay.toml:/etc/mdns-relay.toml:ro \
-  mdns-relay:latest
+The versioned and `latest` Docker tags select the platform automatically. Architecture-specific tags use the format `<version>-<binary suffix>` or `latest-<binary suffix>`.
+
+## Development
+
+Run `cargo test --locked` for the Rust test suite. To verify packet forwarding on Linux, build the binary and run the integration test in a disposable network namespace.
+
+```sh
+cargo build --locked
+sudo unshare --net python3 tests/forwarding.py target/debug/mdns-relay
 ```
 
-### Docker Compose
+Release builds use Rust, Zig, `cargo-zigbuild`, and Buildah. Add the four Rust targets listed above, then run `make release` to test and stage the binaries, checksums, and local container images. Maintainers can publish the staged images with `make push-all` followed by `make push-manifest` after logging in to Docker Hub.
 
-```yaml
-version: '3.8'
+## License
 
-services:
-  mdns-relay:
-    build: .
-    image: engeloded/mdns-relay:latest
-    network_mode: host
-    cap_add: [NET_RAW]
-    volumes:
-      - /etc/mdns-relay.toml:/etc/mdns-relay.toml:ro
-    restart: unless-stopped
-```
-
-> 💡 The `:latest` tag is a multi-arch manifest (x86\_64, arm64, armv7).
-> You can also pull a specific image like:
->
-> ```bash
-> docker pull engeloded/mdns-relay:1.0.0-aarch64-unknown-linux-musl
-> ```
-
----
-
-## 🏗️ Build from Source
-
-```bash
-# Build for your native system
-make build
-
-# Build for ARM64 (RPi 4+)
-make build TARGET=aarch64-unknown-linux-musl
-
-# Build for ARMv7 (RPi 3)
-make build TARGET=armv7-unknown-linux-musleabihf
-
-# Build for all supported platforms
-make build-all
-```
-
----
-
-## 🔍 Command Line Options
-
-```bash
-mdns-relay --help
-```
-
-```
-Usage: mdns-relay [OPTIONS]
-
-Options:
-  -c, --config <FILE>  Configuration file path [default: /etc/mdns-relay.toml]
-  -v, --version        Print version information
-  -h, --help           Print help
-```
-
----
-
-## 🧰 Example Configurations
-
-### HomeKit or Matter Across Wi-Fi & Ethernet
-
-```toml
-[[interface]]
-src = "eth0"
-dst = "wlan0"
-stack = "dual"
-
-[[interface]]
-src = "wlan0"
-dst = "eth0"
-stack = "dual"
-```
-
-### Bridging VLANs
-
-```toml
-[[interface]]
-src = "eth0"
-dst = "eth0.100"
-stack = "ipv4"
-```
-
-### Docker Host + LAN
-
-```toml
-[[interface]]
-src = "docker0"
-dst = "eth0"
-stack = "ipv4"
-```
-
-### Proxmox or Hypervisor Networks
-
-```toml
-[[interface]]
-src = "vmbr0"
-dst = "eth0"
-stack = "dual"
-```
-
----
-
-## 🥮 Troubleshooting
-
-### Debug Mode
-
-```toml
-log_level = "debug"
-
-[[interface]]
-src = "eth0"
-dst = "eth1"
-stack = "dual"
-```
-
-```bash
-mdns-relay --config debug.toml
-```
-
-### mDNS Discovery
-
-```bash
-# View services
-avahi-browse -a
-dns-sd -B _services._dns-sd._udp
-```
-
-### Log Monitoring
-
-```bash
-# systemd logs
-sudo journalctl -u mdns-relay -f
-
-# Docker logs
-docker logs -f mdns-relay
-```
-
----
-
-## 🧠 Best Practices
-
-* Use `stack = "dual"` for maximum compatibility
-* Use bidirectional interface definitions (src → dst and dst → src)
-* Always verify interface names via `ip link show`
-* Ensure Docker runs with `--net=host --cap-add=NET_RAW`
-* Test with `log_level = "debug"` to confirm packet flow
-
----
-
-## 📦 Docker Images
-
-Published with `make release`, tags include:
-
-* `engeloded/mdns-relay:latest` – multi-arch (auto-selects arch)
-* `engeloded/mdns-relay:<version>-<target>` – arch-specific
-
-Supported targets:
-
-* `x86_64-unknown-linux-musl`
-* `aarch64-unknown-linux-musl`
-* `armv7-unknown-linux-musleabihf`
-* `i686-unknown-linux-musl`
-
----
-
-## 📜 License
-
-MIT License — see [LICENSE](./LICENSE)
-
----
-
-## ✍️ Author
-
-Created by **Engel Oded**
-Contributions and feedback welcome!
-
----
+[MIT](LICENSE)

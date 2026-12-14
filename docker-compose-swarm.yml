@@ -1,64 +1,28 @@
-version: '3.8'
-
+version: "3.8"
 services:
   mdns-relay:
-    build: .
-    image: engeloded/mdns-relay:latest
-    container_name: mdns-relay
-    restart: unless-stopped
-
-    # Network configuration - CRITICAL for mDNS
-    network_mode: host
-
-    # Required capabilities for multicast socket operations
-    cap_add:
-      - NET_RAW
-    cap_drop:
-      - ALL
-
-    # Security settings
+    image: engeloded/mdns-relay:1.0.1
+    networks: [hostnet]
+    user: "65534:65534"
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
     read_only: true
-    user: "1000:1000"
-    security_opt:
-      - no-new-privileges:true
-
-    # Mount configuration file
     volumes:
       - /etc/mdns-relay.toml:/etc/mdns-relay.toml:ro
-      - /etc/localtime:/etc/localtime:ro
-
-    # Environment variables for logging
-    environment:
-      - RUST_LOG=info
-      - RUST_BACKTRACE=1
-
-    # Resource limits to prevent runaway processes
     deploy:
+      placement:
+        constraints: [node.labels.mdns-relay == true]
       resources:
         limits:
           memory: 128M
-          cpus: '0.5'
-        reservations:
-          memory: 32M
-          cpus: '0.1'
-
-    # Health check
+          cpus: "0.5"
     healthcheck:
-      test: ["CMD", "pgrep", "mdns-relay"]
+      test: ["CMD", "pgrep", "-x", "mdns-relay"]
       interval: 30s
-      timeout: 10s
+      timeout: 5s
       retries: 3
-      start_period: 10s
 
-    # Logging configuration
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-    # Labels for monitoring/management
-    labels:
-      - "com.docker.compose.project=homelab"
-      - "service.name=mdns-relay"
-      - "service.version=1.0.0"
+networks:
+  hostnet:
+    external: true
+    name: host

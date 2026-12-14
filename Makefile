@@ -1,188 +1,85 @@
-# Common musl targets
-COMMON_TARGETS := \
-  x86_64-unknown-linux-musl \
-  aarch64-unknown-linux-musl \
-  armv7-unknown-linux-musleabihf \
-  i686-unknown-linux-musl
+.DEFAULT_GOAL := help
 
+CARGO ?= cargo
+BUILDAH ?= buildah --storage-driver vfs
+IMAGE ?= docker.io/engeloded/mdns-relay
 TARGET ?= x86_64-unknown-linux-musl
-BUILD_MODE ?= release
-BIN_NAME := mdns-relay
-VERSION := $(shell grep '^version' Cargo.toml | cut -d'"' -f2)
-REGISTRY ?=
-IMAGE_TAG_BASE := $(if $(REGISTRY),$(REGISTRY)/,)$(BIN_NAME)
+TARGETS := x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf i686-unknown-linux-musl
+VERSION := $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)
+BINARY := mdns-relay-$(VERSION)-$(TARGET)
 
-# Target → rust-musl-cross image name
-define map_target_to_image
-$(if $(filter $(1),x86_64-unknown-linux-musl),x86_64-musl,\
-$(if $(filter $(1),aarch64-unknown-linux-musl),aarch64-musl,\
-$(if $(filter $(1),armv7-unknown-linux-musleabihf),armv7-musleabihf,\
-$(if $(filter $(1),i686-unknown-linux-musl),i686-musl,\
-$(error ❌ Unknown TARGET: $(1))))))
-endef
+platform_x86_64-unknown-linux-musl := linux/amd64
+platform_aarch64-unknown-linux-musl := linux/arm64
+platform_armv7-unknown-linux-musleabihf := linux/arm/v7
+platform_i686-unknown-linux-musl := linux/386
+PLATFORM := $(platform_$(TARGET))
 
-# Target → Docker platform
-define map_target_to_platform
-$(if $(filter $(1),x86_64-unknown-linux-musl),linux/amd64,\
-$(if $(filter $(1),aarch64-unknown-linux-musl),linux/arm64,\
-$(if $(filter $(1),armv7-unknown-linux-musleabihf),linux/arm/v7,\
-$(if $(filter $(1),i686-unknown-linux-musl),linux/386,\
-$(error ❌ Unsupported target for Docker: $(1))))))
-endef
+.PHONY: help build test lint verify dist dist-all install docker docker-all push-all push-manifest release show-targets
 
-# Extract Docker arch from platform string (e.g. linux/arm/v7 → arm)
-define map_platform_to_arch
-$(word 2,$(subst /, ,$(1)))
-endef
+help: ## List available targets
+	@awk 'BEGIN { FS = ":.*## " } /^[a-z-]+:.*## / { printf "%-15s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
-# Extract Docker variant from platform string (e.g. linux/arm/v7 → v7)
-define map_platform_to_variant
-$(word 3,$(subst /, ,$(1)))
-endef
+show-targets: ## List supported release targets
+	@printf '%s\n' $(TARGETS)
 
-TARGET_PLATFORMS := $(foreach t,$(COMMON_TARGETS),"$(t):$(call map_target_to_platform,$(t))")
-IMAGE := messense/rust-musl-cross:$(strip $(call map_target_to_image,$(TARGET)))
+build: ## Build a static Linux binary with cargo-zigbuild
+	@test -n "$(PLATFORM)" || { echo "Unsupported target: $(TARGET)" >&2; exit 1; }
+	$(CARGO) zigbuild --locked --release --target $(TARGET)
 
-CARGO_FLAGS := --locked --target $(TARGET)
-ifeq ($(BUILD_MODE),debug)
-    BUILD_DIR := debug
-else
-    CARGO_FLAGS += --release
-    BUILD_DIR := release
-endif
+test: ## Run host tests
+	$(CARGO) test --locked
 
-.PHONY: push push-manifest status install clean dist docker push-all docker-all build-all dist-all release all test lint strip show-targets help
+lint: ## Run Clippy on all targets in the host crate
+	$(CARGO) clippy --locked --all-targets -- -D warnings
 
-help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
+verify: test lint ## Run tests and lint before packaging
 
-show-targets: ## Show supported target architectures
-	@echo "Supported Target Architectures:"
-	@for target in $(COMMON_TARGETS); do echo "  $$target"; done
+dist: build ## Stage one release binary
+	install -D -m 0755 target/$(TARGET)/release/mdns-relay dist/$(BINARY)
 
-build-all: ## Build all supported targets
-	@for target in $(COMMON_TARGETS); do \
-		echo "Building $(BIN_NAME) for $$target ($(BUILD_MODE) mode)..."; \
-		$(MAKE) build TARGET=$$target || exit 1; \
+dist-all: ## Stage all release binaries and their checksums
+	@set -e; for target in $(TARGETS); do $(MAKE) dist TARGET=$$target; done
+	cd dist && sha256sum $(foreach target,$(TARGETS),mdns-relay-$(VERSION)-$(target)) > SHA256SUMS
+
+install: build ## Install the binary and systemd unit without overwriting config
+	install -D -m 0755 target/$(TARGET)/release/mdns-relay "$(DESTDIR)/usr/local/bin/mdns-relay"
+	install -D -m 0644 systemd/mdns-relay.service "$(DESTDIR)/etc/systemd/system/mdns-relay.service"
+	test -e "$(DESTDIR)/etc/mdns-relay.toml" || install -D -m 0644 etc/mdns-relay.toml "$(DESTDIR)/etc/mdns-relay.toml"
+
+docker: ## Package a staged binary as a local container image
+	@test -n "$(PLATFORM)" || { echo "Unsupported target: $(TARGET)" >&2; exit 1; }
+	$(BUILDAH) bud --pull=always --platform $(PLATFORM) \
+		--build-arg VERSION=$(VERSION) --build-arg BIN_NAME=$(BINARY) \
+		--build-arg REVISION="$$(git rev-parse HEAD)" \
+		--tag "$(IMAGE):$(VERSION)-$(TARGET)" .
+
+docker-all: ## Package all four staged binaries as local images
+	@set -e; for target in $(TARGETS); do $(MAKE) docker TARGET=$$target; done
+
+push-all: ## Push versioned and latest per-architecture tags
+	@set -e; for target in $(TARGETS); do \
+		image="$(IMAGE):$(VERSION)-$$target"; \
+		$(BUILDAH) push "$$image" "docker://$$image"; \
+		$(BUILDAH) push "$$image" "docker://$(IMAGE):latest-$$target"; \
 	done
 
-dist-all: ## Build + package for all targets
-	@for target in $(COMMON_TARGETS); do \
-		echo "Creating dist for $$target..."; \
-		$(MAKE) dist TARGET=$$target || exit 1; \
-	done
+push-manifest: ## Push versioned and latest multi-architecture tags
+	@set -e; \
+	manifest="localhost/mdns-relay-release:$(VERSION)"; \
+	if $(BUILDAH) manifest exists "$$manifest"; then $(BUILDAH) manifest rm "$$manifest"; fi; \
+	$(BUILDAH) manifest create "$$manifest"; \
+	for target in $(TARGETS); do \
+		case "$$target" in \
+			x86_64*) arch=amd64; set -- ;; \
+			aarch64*) arch=arm64; set -- ;; \
+			armv7*) arch=arm; set -- --variant v7 ;; \
+			i686*) arch=386; set -- ;; \
+		esac; \
+		$(BUILDAH) manifest add --arch "$$arch" "$$@" "$$manifest" "$(IMAGE):$(VERSION)-$$target"; \
+	done; \
+	$(BUILDAH) manifest push --all "$$manifest" "docker://$(IMAGE):$(VERSION)"; \
+	$(BUILDAH) manifest push --all "$$manifest" "docker://$(IMAGE):latest"
 
-docker-all: ## Build Docker images for all targets
-	@for target in $(COMMON_TARGETS); do \
-	  echo "Building Docker image for $$target..."; \
-	  $(MAKE) docker TARGET=$$target || exit 1; \
-	done
-
-push-all: ## Push all built images for all targets
-	@for target in $(COMMON_TARGETS); do \
-	  echo "Pushing $$target..."; \
-	  docker push $(IMAGE_TAG_BASE):$(VERSION)-$$target || exit 1; \
-	  docker push $(IMAGE_TAG_BASE):latest-$$target || exit 1; \
-	done
-
-push-manifest: ## Create and push multi-arch manifest for :latest
-	@echo "Creating multi-arch manifest for :latest..."
-	docker manifest create --amend $(IMAGE_TAG_BASE):latest \
-	$(foreach t,$(COMMON_TARGETS),$(IMAGE_TAG_BASE):latest-$(t))
-
-	@echo "Annotating platforms..."
-	@for pair in $(TARGET_PLATFORMS); do \
-	  pair=$$(echo $$pair | tr -d '"'); \
-	  t=$$(echo $$pair | cut -d: -f1); \
-	  platform=$$(echo $$pair | cut -d: -f2); \
-	  arch=$$(echo $$platform | cut -d/ -f2); \
-	  variant=$$(echo $$platform | cut -d/ -f3); \
-	  echo "Annotating $$t → arch=$$arch variant=$$variant"; \
-	  if [ -n "$$arch" ]; then \
-	    if [ -n "$$variant" ]; then \
-	      docker manifest annotate $(IMAGE_TAG_BASE):latest $(IMAGE_TAG_BASE):latest-$$t --os linux --arch $$arch --variant $$variant; \
-	    else \
-	      docker manifest annotate $(IMAGE_TAG_BASE):latest $(IMAGE_TAG_BASE):latest-$$t --os linux --arch $$arch; \
-	    fi; \
-	  else \
-	    echo "⚠️  Skipping $$t: failed to parse arch from $$platform"; \
-	  fi; \
-	done
-
-	docker manifest push $(IMAGE_TAG_BASE):latest
-
-release: test lint dist-all docker-all push-all push-manifest ## Full release process
-
-all: test lint build dist ## Run tests, lint, build, and create dist
-
-build: ## Build the binary for specified target
-	@echo "Building $(BIN_NAME) for $(TARGET) ($(BUILD_MODE) mode)..."
-	docker run --rm \
-		-e RUSTFLAGS=--cfg=build_version=\"$(VERSION)\" \
-		-v $$PWD:/app -w /app $(IMAGE) \
-		cargo build $(CARGO_FLAGS)
-
-test: ## Run tests
-	@echo "Running tests..."
-	docker run --rm -v $$PWD:/app -w /app $(IMAGE) \
-		cargo test --target $(TARGET)
-
-lint: ## Run clippy linter
-	@echo "Running clippy..."
-	docker run --rm -v $$PWD:/app -w /app $(IMAGE) \
-		cargo clippy --target $(TARGET) -- -D warnings
-
-strip: ## Strip debug symbols (release mode only)
-ifeq ($(BUILD_MODE),release)
-	@echo "Stripping debug symbols..."
-	docker run --rm -v $$PWD:/app -w /app $(IMAGE) \
-		musl-strip target/$(TARGET)/$(BUILD_DIR)/$(BIN_NAME)
-else
-	@echo "Skipping strip (debug mode)"
-endif
-
-dist: build strip ## Package build output
-	@echo "Creating distribution package..."
-	mkdir -p dist
-	cp target/$(TARGET)/$(BUILD_DIR)/$(BIN_NAME) dist/$(BIN_NAME)-$(VERSION)-$(TARGET)
-	cp etc/mdns-relay.toml dist/
-	cp systemd/mdns-relay.service dist/
-	cp docker-compose.yml dist/
-	@echo "dist/$(BIN_NAME)-$(VERSION)-$(TARGET)"
-
-docker: ## Build and tag Docker image for a specific TARGET
-	@echo "Building Docker image for $(TARGET)..."
-	docker buildx create --name mdns-builder --use --bootstrap 2>/dev/null || true
-	docker buildx build \
-		--platform $(call map_target_to_platform,$(TARGET)) \
-		--build-arg VERSION=$(VERSION) \
-		--build-arg TARGET=$(TARGET) \
-		--build-arg BIN_NAME=$(BIN_NAME)-$(VERSION)-$(TARGET) \
-		--tag $(IMAGE_TAG_BASE):$(VERSION)-$(TARGET) \
-		--tag $(IMAGE_TAG_BASE):latest-$(TARGET) \
-		--load .
-
-push: ## Push Docker image for a specific TARGET
-	@echo "Pushing $(TARGET)..."
-	docker push $(IMAGE_TAG_BASE):$(VERSION)-$(TARGET)
-	docker push $(IMAGE_TAG_BASE):latest-$(TARGET)
-
-install: build ## Install binary locally (Linux + systemd)
-	@echo "Installing $(BIN_NAME)..."
-	sudo cp target/$(TARGET)/$(BUILD_DIR)/$(BIN_NAME) /usr/local/bin/
-	sudo chmod +x /usr/local/bin/$(BIN_NAME)
-	sudo cp etc/mdns-relay.toml /etc/
-	sudo cp systemd/mdns-relay.service /etc/systemd/system/
-	sudo systemctl daemon-reload
-	@echo "Installed! Run: sudo systemctl enable --now mdns-relay"
-
-clean: ## Clean build artifacts
-	@echo "Cleaning..."
-	rm -rf target dist
-
-status: ## Show current build status
-	@echo "Build Status:"
-	@echo "  Target:        $(TARGET)"
-	@echo "  Build Mode:    $(BUILD_MODE)"
-	@echo "  Version:       $(VERSION)"
-	@echo "  Docker Image:  $(BIN_NAME):$(VERSION)"
+release: verify ## Build release artifacts and local images
+	$(MAKE) dist-all
+	$(MAKE) docker-all

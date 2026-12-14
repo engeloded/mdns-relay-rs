@@ -99,6 +99,7 @@ fn setup_logging(config: &Config) -> Result<()> {
 fn build_cli() -> Command {
     Command::new("mdns-relay")
         .version(VERSION)
+        .disable_version_flag(true)
         .author("Engel Oded")
         .about("A lightweight, high-performance mDNS relay for IPv4/IPv6 across network segments")
         .long_about("Forwards mDNS multicast packets between network interfaces, enabling service discovery across isolated subnets. Ideal for Matter, HomeKit, and similar protocols.")
@@ -187,6 +188,16 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use tracing::Level;
+
+    #[test]
+    fn test_cli_flags() {
+        assert!(build_cli().try_get_matches_from(["mdns-relay"]).is_ok());
+        for flag in ["-v", "--version"] {
+            let error = build_cli().try_get_matches_from(["mdns-relay", flag]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert!(error.to_string().contains(VERSION));
+        }
+    }
 
     #[test]
     fn test_log_level_parsing() {
