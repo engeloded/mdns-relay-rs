@@ -4,7 +4,7 @@ mDNS Relay forwards multicast DNS traffic between selected interfaces on a Linux
 
 ## Configuration
 
-Copy [the sample configuration](etc/mdns-relay.toml) to `/etc/mdns-relay.toml` and replace the interface names. Run `ip -br addr` on the relay host to find them. Each entry forwards in one direction. For discovery in both directions, add the reverse entry.
+Copy [the sample configuration](etc/mdns-relay.toml) to `/etc/mdns-relay.toml` and replace the interface names. Run `ip -br addr` on the relay host to find them. Each entry forwards multicast in one direction. For discovery in both directions, add the reverse entry. One-shot queries can receive a unicast reply back through their original entry.
 
 ```toml
 [[interface]]
@@ -69,7 +69,7 @@ The versioned and `latest` Docker tags select the platform automatically. Archit
 
 ## Development
 
-Run `cargo test --locked` for the Rust test suite. To verify packet forwarding on Linux, build the binary and run the integration test in a disposable network namespace.
+Run `cargo test --locked` for the Rust test suite. To verify packet forwarding and discovery round trips on Linux, build the binary and run the integration test in a disposable network namespace.
 
 ```sh
 cargo build --locked

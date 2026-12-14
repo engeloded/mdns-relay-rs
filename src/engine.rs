@@ -1,5 +1,8 @@
 //! Core relay engine for the mDNS relay
 
+mod dns;
+mod legacy;
+
 use std::collections::{BTreeSet, HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
@@ -17,7 +20,7 @@ use crate::config::{Config, StackMode, load_config};
 use crate::network::{
     MioSocketHandler, DestinationSocket, validate_interfaces, determine_stack_mode,
     create_ipv4_listening_socket, create_ipv6_listening_socket,
-    create_ipv4_forwarding_socket, create_ipv6_forwarding_socket
+    create_ipv4_sender, create_ipv6_sender, MDNS_PORT
 };
 
 /// Global signal flags for signal handling
@@ -88,6 +91,7 @@ pub struct MioRelayEngine {
     poll: Poll,
     events: Events,
     handlers: HashMap<Token, MioSocketHandler>,
+    legacy: legacy::LegacyQueries,
     cache_ttl: Duration,
     max_cache_size: usize,
     loop_detection_window: Duration,
@@ -154,7 +158,7 @@ impl MioRelayEngine {
 
                         for config in &configs {
                             if matches!(config.stack, StackMode::Ipv4 | StackMode::Dual) {
-                                match create_ipv4_forwarding_socket(&config.dst) {
+                                match create_ipv4_sender(&config.dst, MDNS_PORT) {
                                     Ok(fwd_socket) => {
                                         destination_sockets.push(DestinationSocket::new(
                                             config.dst.clone(),
@@ -224,7 +228,7 @@ impl MioRelayEngine {
 
                         for config in &configs {
                             if matches!(config.stack, StackMode::Ipv6 | StackMode::Dual) {
-                                match create_ipv6_forwarding_socket(&config.dst) {
+                                match create_ipv6_sender(&config.dst, MDNS_PORT) {
                                     Ok(fwd_socket) => {
                                         destination_sockets.push(DestinationSocket::new(
                                             config.dst.clone(),
@@ -305,6 +309,8 @@ impl MioRelayEngine {
             "Relay engine initialized"
         );
 
+        let legacy = legacy::LegacyQueries::new(poll.registry(), &handlers, token_counter, buffer_size)?;
+
         Ok(MioRelayEngine {
             config,
             cache: HashMap::new(),
@@ -312,6 +318,7 @@ impl MioRelayEngine {
             poll,
             events,
             handlers,
+            legacy,
             cache_ttl,
             max_cache_size,
             loop_detection_window,
@@ -393,7 +400,11 @@ impl MioRelayEngine {
             }
 
             for token in events_to_process {
-                self.process_socket_event(token)?;
+                if self.handlers.contains_key(&token) {
+                    self.process_socket_event(token)?;
+                } else {
+                    self.legacy.receive(token, &self.handlers, &self.stats);
+                }
             }
 
             // Periodic maintenance tasks
@@ -451,8 +462,13 @@ impl MioRelayEngine {
 
                     let addr_string = addr.to_string();
 
-                    // Check if we should forward this packet
                     if self.should_forward(&packet_buffer, &addr_string, &interface_name) {
+                        if addr.port() != MDNS_PORT {
+                            self.legacy.forward(token, addr, &mut packet_buffer, &self.stats);
+                            continue;
+                        }
+                        // Return continuous-discovery answers over the reverse multicast route.
+                        dns::request_multicast_replies(&mut packet_buffer);
                         if let Some(handler_mut) = self.handlers.get_mut(&token) {
                             if let Err(e) = handler_mut.forward_packet(&packet_buffer, &self.stats) {
                                 warn!(
@@ -770,6 +786,7 @@ mod tests {
             poll: Poll::new().unwrap(),
             events: Events::with_capacity(64),
             handlers: HashMap::new(),
+            legacy: legacy::LegacyQueries::default(),
             cache_ttl: Duration::from_secs(10),
             max_cache_size: 1000,
             loop_detection_window: Duration::from_millis(200),

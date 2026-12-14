@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::Ordering;
 use anyhow::{Context, Result};
 use get_if_addrs::get_if_addrs;
@@ -19,6 +19,17 @@ pub const MDNS_PORT: u16 = 5353;
 pub const IPV4_MDNS_ADDR: &str = "224.0.0.251";
 /// IPv6 mDNS multicast address
 pub const IPV6_MDNS_ADDR: &str = "ff02::fb";
+
+pub(crate) fn multicast_destination(ipv6: bool, interface: &str) -> Result<SocketAddr> {
+    if ipv6 {
+        let scope = if_nametoindex(interface)
+            .ok_or_else(|| RelayError::InterfaceNotFound(interface.to_string()))?;
+        let group = IPV6_MDNS_ADDR.parse::<Ipv6Addr>()?;
+        Ok(SocketAddrV6::new(group, MDNS_PORT, 0, scope).into())
+    } else {
+        Ok(SocketAddr::from((IPV4_MDNS_ADDR.parse::<Ipv4Addr>()?, MDNS_PORT)))
+    }
+}
 
 /// Portable interface name to index conversion using libc
 ///
@@ -157,26 +168,12 @@ impl MioSocketHandler {
         destinations = self.destination_sockets.len()
     ))]
     pub fn forward_packet(&mut self, data: &[u8], stats: &crate::engine::RelayStatistics) -> Result<()> {
-        // Choose the appropriate multicast address based on IP version
-        let multicast_addr = if self.is_ipv6 {
-            SocketAddr::new(
-                IPV6_MDNS_ADDR.parse::<Ipv6Addr>()
-                    .context("Invalid IPv6 multicast address")?.into(),
-                MDNS_PORT
-            )
-        } else {
-            SocketAddr::new(
-                IPV4_MDNS_ADDR.parse::<Ipv4Addr>()
-                    .context("Invalid IPv4 multicast address")?.into(),
-                MDNS_PORT
-            )
-        };
-
         let mut forwarded_count = 0;
         let mut error_count = 0;
 
         // Forward to ALL configured destination interfaces for this source
         for dest in &mut self.destination_sockets {
+            let multicast_addr = multicast_destination(self.is_ipv6, &dest.interface_name)?;
             match dest.socket.send_to(data, multicast_addr) {
                 Ok(_) => {
                     forwarded_count += 1;
@@ -270,6 +267,7 @@ pub fn create_ipv4_listening_socket(interface_name: &str) -> Result<MioUdpSocket
     }
     socket.set_nonblocking(true)
         .context("Failed to set non-blocking")?;
+    socket.set_ttl(255)?;
 
     // CRITICAL: Bind to INADDR_ANY, not multicast address
     let bind_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), MDNS_PORT);
@@ -348,6 +346,7 @@ pub fn create_ipv6_listening_socket(interface_name: &str) -> Result<MioUdpSocket
         .context("Failed to set IPV6_V6ONLY")?;
     socket.set_nonblocking(true)
         .context("Failed to set non-blocking")?;
+    socket.set_unicast_hops_v6(255)?;
 
     // Bind to [::]:5353
     let bind_addr = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), MDNS_PORT);
@@ -400,20 +399,29 @@ pub fn create_ipv6_listening_socket(interface_name: &str) -> Result<MioUdpSocket
 /// A configured MioUdpSocket ready for sending packets
 #[instrument(skip_all, fields(interface = %dst_interface))]
 pub fn create_ipv4_forwarding_socket(dst_interface: &str) -> Result<MioUdpSocket> {
+    create_ipv4_sender(dst_interface, 0)
+}
+
+pub(crate) fn create_ipv4_sender(dst_interface: &str, port: u16) -> Result<MioUdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("Failed to create IPv4 forwarding socket")?;
 
     socket.set_nonblocking(true)
         .context("Failed to set non-blocking")?;
 
-    // Bind to any available port
-    let bind_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
-    socket.bind(&socket2::SockAddr::from(bind_addr))
-        .context("Failed to bind IPv4 forwarding socket")?;
-
+    if port == MDNS_PORT {
+        socket.set_reuse_address(true)?;
+        socket.set_reuse_port(true)?;
+    }
+    socket.set_multicast_loop_v4(false)?;
+    socket.set_multicast_ttl_v4(255)?;
     // Bind socket to specific interface (works without IP)
     socket.bind_device(Some(dst_interface.as_bytes()))
         .with_context(|| format!("Failed to bind forwarding socket to interface {}", dst_interface))?;
+
+    let bind_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
+    socket.bind(&socket2::SockAddr::from(bind_addr))
+        .context("Failed to bind IPv4 forwarding socket")?;
 
     // Try to set multicast interface if IP available (don't fail if not)
     let interfaces = get_if_addrs()
@@ -461,6 +469,10 @@ pub fn create_ipv4_forwarding_socket(dst_interface: &str) -> Result<MioUdpSocket
 /// A configured MioUdpSocket ready for sending packets
 #[instrument(skip_all, fields(interface = %dst_interface))]
 pub fn create_ipv6_forwarding_socket(dst_interface: &str) -> Result<MioUdpSocket> {
+    create_ipv6_sender(dst_interface, 0)
+}
+
+pub(crate) fn create_ipv6_sender(dst_interface: &str, port: u16) -> Result<MioUdpSocket> {
     let iface_index = if_nametoindex(dst_interface)
         .ok_or_else(|| RelayError::InterfaceNotFound(dst_interface.to_string()))?;
 
@@ -470,14 +482,20 @@ pub fn create_ipv6_forwarding_socket(dst_interface: &str) -> Result<MioUdpSocket
     socket.set_nonblocking(true)
         .context("Failed to set non-blocking")?;
 
-    // Bind to any available port for sending
-    let bind_addr = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0);
-    socket.bind(&socket2::SockAddr::from(bind_addr))
-        .context("Failed to bind IPv6 forwarding socket")?;
-
+    if port == MDNS_PORT {
+        socket.set_reuse_address(true)?;
+        socket.set_reuse_port(true)?;
+    }
+    socket.set_only_v6(true)?;
+    socket.set_multicast_loop_v6(false)?;
+    socket.set_multicast_hops_v6(255)?;
     // Bind socket to specific interface (works without IP)
     socket.bind_device(Some(dst_interface.as_bytes()))
         .with_context(|| format!("Failed to bind IPv6 forwarding socket to interface {}", dst_interface))?;
+
+    let bind_addr = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port);
+    socket.bind(&socket2::SockAddr::from(bind_addr))
+        .context("Failed to bind IPv6 forwarding socket")?;
 
     // Set the outgoing multicast interface
     socket.set_multicast_if_v6(iface_index)
