@@ -17,7 +17,7 @@ services:
           memory: 128M
           cpus: "0.5"
     healthcheck:
-      test: ["CMD", "pgrep", "-x", "mdns-relay"]
+      test: ["CMD", "/usr/local/bin/mdns-relay", "--healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3

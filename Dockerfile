@@ -1,4 +1,4 @@
-FROM docker.io/library/alpine:3.24
+FROM scratch
 
 ARG VERSION
 ARG REVISION

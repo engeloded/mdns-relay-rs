@@ -24,7 +24,7 @@ Place optional settings before the first `[[interface]]` entry. Common settings 
 
 ## Run with Docker
 
-The container uses the Linux host's network namespace to reach its interfaces. Keep the configuration readable by UID 65534.
+The image contains the static relay binary. The container uses the Linux host's network namespace to reach its interfaces. Keep the configuration readable by UID 65534.
 
 ```sh
 docker run -d --name mdns-relay --restart unless-stopped \

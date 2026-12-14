@@ -48,7 +48,7 @@ install: build ## Install the binary and systemd unit without overwriting config
 
 docker: ## Package a staged binary as a local container image
 	@test -n "$(PLATFORM)" || { echo "Unsupported target: $(TARGET)" >&2; exit 1; }
-	$(BUILDAH) bud --pull=always --platform $(PLATFORM) \
+	$(BUILDAH) bud --platform $(PLATFORM) \
 		--build-arg VERSION=$(VERSION) --build-arg BIN_NAME=$(BINARY) \
 		--build-arg REVISION="$$(git rev-parse HEAD)" \
 		--tag "$(IMAGE):$(VERSION)-$(TARGET)" .

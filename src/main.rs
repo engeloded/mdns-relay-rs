@@ -113,6 +113,12 @@ fn build_cli() -> Command {
                 .value_parser(clap::value_parser!(PathBuf))
         )
         .arg(
+            Arg::new("healthcheck")
+                .long("healthcheck")
+                .help("Check that the relay is running as PID 1 in a container")
+                .action(ArgAction::SetTrue)
+        )
+        .arg(
             Arg::new("version")
                 .short('v')
                 .long("version")
@@ -130,6 +136,13 @@ fn build_cli() -> Command {
 /// * `Result<()>` - Ok if program executed successfully, Error otherwise
 fn main() -> Result<()> {
     let matches = build_cli().get_matches();
+    if matches.get_flag("healthcheck") {
+        let process = std::fs::read_to_string("/proc/1/comm")
+            .context("Failed to read container PID 1")?;
+        anyhow::ensure!(process.trim_end() == "mdns-relay", "The relay is not running as PID 1");
+        return Ok(());
+    }
+
     let config_path = matches.get_one::<PathBuf>("config").unwrap().clone();
 
     // Load configuration first to get logging settings
@@ -192,6 +205,10 @@ mod tests {
     #[test]
     fn test_cli_flags() {
         assert!(build_cli().try_get_matches_from(["mdns-relay"]).is_ok());
+        assert!(build_cli()
+            .try_get_matches_from(["mdns-relay", "--healthcheck"])
+            .unwrap()
+            .get_flag("healthcheck"));
         for flag in ["-v", "--version"] {
             let error = build_cli().try_get_matches_from(["mdns-relay", flag]).unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
